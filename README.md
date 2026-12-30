@@ -18,7 +18,7 @@ Rebuttal.live is a real-time debate platform. You join a live room, argue your s
 
 **Real-time rooms.** A Node.js server uses Socket.IO to run rooms, timers, turns and matchmaking, so every player sees the same state.
 
-**AI judging.** GPT-4o mini scores each argument from 0 to 30 on logic, evidence, depth and vocabulary, and returns short feedback. If the model takes longer than 10 seconds or fails, a simple length-based score is used so the debate keeps moving.
+**AI judging.** AI scores each argument from 0 to 30 on logic, evidence, depth and vocabulary, and returns short feedback. If the model takes longer than 10 seconds or fails, a simple length-based score is used so the debate keeps moving.
 
 **Repeat detection.** Before calling the model, the server compares a new argument with the player's last five using Jaccard similarity. Near-identical arguments score zero without using an API call.
 
