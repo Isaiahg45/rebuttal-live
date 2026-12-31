@@ -239,21 +239,9 @@ const { buddies, pendingSent, pendingReceived, sendRequest, acceptRequest, decli
                         setBuddyError('Not enough Rebut coins — you need 25 💰')
                         return
                       }
-                      // Deduct 25 coins first
-                      const { error: coinErr } = await supabase
-                        .from('profiles')
-                        .update({ coins: myCoins - 25 })
-                        .eq('username', myProfile!.username)
-                      if (coinErr) { setBuddyError('Failed to deduct coins. Try again.'); return }
-                      const result = await sendRequest(viewedUsername)
-                      if (result?.error) {
-                        // Refund coins if request failed
-                        await supabase.from('profiles').update({ coins: myCoins }).eq('username', myProfile!.username)
-                        setBuddyError(result.error)
-                        refreshProfile()
-                      } else {
-                        refreshProfile()
-                      }
+                      const result = await sendRequest(viewedUsername) // charges the 25 coins
+                      if (result?.error) setBuddyError(result.error)
+                      refreshProfile()
                     }} style={{ background: 'linear-gradient(135deg, #a855f7, #7c3aed)', border: 'none', borderRadius: '10px', padding: '10px 20px', color: '#fff', fontSize: '13px', fontWeight: 700, cursor: 'pointer', fontFamily: 'DM Sans, sans-serif', boxShadow: '0 0 20px rgba(168,85,247,0.4)', display: 'flex', alignItems: 'center', gap: '6px' }}>
                     🤝 Add Buddy <span style={{ fontSize: '11px', opacity: 0.8, background: 'rgba(0,0,0,0.2)', borderRadius: '6px', padding: '2px 6px' }}>25 💰</span>
                   </button>

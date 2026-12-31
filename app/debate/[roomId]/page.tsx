@@ -1,11 +1,12 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'next/navigation'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { supabase } from '../../../lib/supabase'
 import { useAuth } from '../../context/AuthContext'
 import Nav from '../../components/Nav'
 import { useRouter } from 'next/navigation'
+import { connectSocket } from '../../../lib/socket'
 
 interface Message {
   id: string
@@ -252,7 +253,7 @@ export default function DebatePage() {
       document.addEventListener('touchstart', unlockAudio, { once: true })
     }, 500)
 
-    const socket = io('https://rebuttal-live-production-3388.up.railway.app', { transports: ['websocket', 'polling'] })
+    const socket = connectSocket()
     socketRef.current = socket
 
     socket.on('connect', () => {
@@ -348,15 +349,14 @@ export default function DebatePage() {
     })
 
     socket.on('debate_ended', async ({
-      standings: s, eloChanges, forfeit, forfeitUsername, customStake, serverHandledElo, draw,
+      standings: s, eloDeltas, forfeit, forfeitUsername, draw,
     }: {
       standings: Player[]
       eloChanges: EloChanges
       type: string
       forfeit?: boolean
       forfeitUsername?: string
-      customStake?: number
-      serverHandledElo?: boolean
+      eloDeltas?: Record<string, number>
       draw?: boolean
     }) => {
       stopLobbyMusic()
@@ -366,95 +366,20 @@ export default function DebatePage() {
       if (forfeit && forfeitUsername) setForfeitInfo({ username: forfeitUsername })
       if (draw) setIsDraw(true)
 
-      // Resolve bet if one was placed — read via refs since this handler
-      // was registered once at mount and would otherwise see stale state
-      // from before the bet was ever placed.
-      if (betConfirmedRef.current && betTargetRef.current && profileRef.current?.username) {
-        const winner = s?.[0]?.username
-        const target = betTargetRef.current
+      // The server pays out bets. This only tells the player how theirs went.
+      if (betConfirmedRef.current && betTargetRef.current) {
         const amount = betAmountRef.current
-        const bettorUsername = profileRef.current.username
-        supabase.from('bets').update({ status: winner === target ? 'won' : 'lost' })
-          .eq('bettor_username', bettorUsername).eq('room_id', instanceId).eq('status', 'pending').then(() => {})
-        if (winner === target) {
-          // Stake was already deducted from coins when the bet was placed —
-          // crediting back 2x (stake + matching winnings) nets +amount overall.
-          supabase.from('profiles').select('coins').eq('username', bettorUsername).single().then(({ data }) => {
-            const current = data?.coins ?? 0
-            supabase.from('profiles').update({ coins: current + (amount * 2) }).eq('username', bettorUsername).then(() => refreshProfile())
-          })
-          alert(`🎉 Your pick won! You earned ${amount} 💰 Rebut coins!`)
-        } else {
-          // Loss: stake is already gone from the earlier deduction — nothing more to subtract.
-          alert(`❌ Your pick lost. You lost ${amount} 💰 Rebut coins.`)
-          refreshProfile()
-        }
+        if (draw) alert(`🤝 Draw. Your ${amount} 💰 Rebut coins were returned.`)
+        else if (s?.[0]?.username === betTargetRef.current) alert(`🎉 Your pick won! You earned ${amount} 💰 Rebut coins!`)
+        else alert(`❌ Your pick lost. You lost ${amount} 💰 Rebut coins.`)
         setBetConfirmed(false)
         setBetTarget(null)
       }
 
-      if (isSpectatorRef.current) return
-      const currentProfile = profileRef.current
-      const currentUser = userRef.current
-      if (!currentProfile?.username || !currentUser) return
-      const myPlace = s.findIndex(p => p.username === myUsernameRef.current)
-      if (myPlace === -1) return
-      const totalPlayers = s.length
-      const { winnerElo, secondElo, thirdElo, loserBase } = eloChanges
-      let change = 0
-     const opponents = s.filter(p => p.username !== myUsernameRef.current).map(p => p.username)
-      const labelFor = (c: number): 'win' | 'loss' | 'draw' | 'forfeit_by' | 'forfeit_against' => {
-        if (draw) return 'draw'
-        if (forfeit && forfeitUsername === myUsernameRef.current) return 'forfeit_by'
-        if (forfeit && forfeitUsername && forfeitUsername !== myUsernameRef.current) return 'forfeit_against'
-        return myPlace === 0 ? 'win' : 'loss'
-      }
-      const logResult = (c: number) => {
-        const result = labelFor(c)
-        const msgs = {
-          win: `🏆 You won! +${c} ELO`,
-          loss: `❌ You lost. ${c} ELO`,
-          draw: `🤝 Draw — no ELO change`,
-          forfeit_by: `🏳️ You forfeited. ${c} ELO`,
-          forfeit_against: `🏳️ Opponent forfeited — you win! +${c} ELO`,
-        }
-        supabase.from('debate_history').insert({
-          username: myUsernameRef.current, opponents,
-          topic: roomInfo?.topic || '', room_type: roomInfo?.type || '',
-          result, elo_change: c, instance_id: instanceId,
-        }).then(() => {})
-        supabase.from('notifications').insert({
-          recipient_username: myUsernameRef.current,
-          type: 'game_result',
-          message: `${msgs[result]} — "${roomInfo?.topic || ''}"`,
-        }).then(() => {})
-      }
-
-      if (serverHandledElo && customStake) {
-        change = myPlace === 0 ? customStake : -customStake
-        setEloChange(change)
-        logResult(change)
-        const newWins = myPlace === 0 ? (currentProfile.wins ?? 0) + 1 : (currentProfile.wins ?? 0)
-        await supabase.from('profiles').update({ wins: newWins, debates: (currentProfile.debates ?? 0) + 1 }).eq('id', currentUser.id)
-        return
-      } else if (totalPlayers <= 6) {
-        if (myPlace === 0) change = winnerElo
-        else { const f = myPlace / (totalPlayers - 1); change = -Math.round(loserBase * (0.4 + f * 0.6)) }
-      } else {
-        if (myPlace === 0) change = winnerElo
-        else if (myPlace === 1) change = secondElo
-        else if (myPlace === 2) change = thirdElo
-        else { const f = (myPlace - 2) / (totalPlayers - 3); change = -Math.round(loserBase * (0.3 + f * 0.7)) }
-      }
-     setEloChange(change)
-      logResult(change)
-      const newElo = (currentProfile.elo ?? 0) + change
-      const { error } = await supabase.from('profiles').update({
-        elo: newElo,
-        wins: myPlace === 0 ? (currentProfile.wins ?? 0) + 1 : (currentProfile.wins ?? 0),
-        debates: (currentProfile.debates ?? 0) + 1,
-      }).eq('id', currentUser.id)
-      if (error) console.error('ELO save error:', error)
+      // The server has already saved ELO, wins and match history.
+      const change = eloDeltas?.[myUsernameRef.current]
+      if (!isSpectatorRef.current && profileRef.current?.username && change !== undefined) setEloChange(change)
+      setTimeout(refreshProfile, 1500)
     })
 
     socket.on('room_expired', ({ message }: { message: string }) => {
@@ -1015,9 +940,8 @@ export default function DebatePage() {
                   if (!target || !profile?.username) return
                   const myCoins = profile?.coins ?? 0
                   if (myCoins < betAmount) { alert(`Not enough coins. You have ${myCoins} 💰`); return }
-                  const { error } = await supabase.from('bets').insert([{ bettor_username: profile.username, target_username: target, room_id: instanceId, amount: betAmount, status: 'pending' }])
-                  if (error) { console.error('Bet insert failed:', error); alert(`Failed to place bet: ${error.message}`); return }
-                  await supabase.from('profiles').update({ coins: myCoins - betAmount }).eq('username', profile.username)
+                  const result = await socketRef.current?.emitWithAck('place_bet', { instanceId, target, amount: betAmount })
+                  if (!result?.ok) { alert(result?.error ?? 'Failed to place bet.'); return }
                   setBetTarget(target)
                   setBetConfirmed(true)
                   refreshProfile()

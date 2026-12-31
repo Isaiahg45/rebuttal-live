@@ -3,6 +3,7 @@ import { useState, useEffect } from 'react'
 import { supabase } from '../../lib/supabase'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
+import { validateUsername } from '../../lib/username'
 
 type Step = 'choose' | 'email' | 'verify' | 'username'
 
@@ -42,16 +43,6 @@ export default function SignupPage() {
     return () => clearTimeout(timer)
   }, [username])
 
-  const validateUsername = (val: string) => {
-    if (val.length < 3) return 'At least 3 characters'
-    if (val.length > 16) return 'Max 16 characters'
-    if (/\s/.test(val)) return 'No spaces allowed'
-    if (!/^[a-zA-Z0-9_]+$/.test(val)) return 'Letters, numbers, underscores only'
-    const banned = ['fuck','shit','nigga','nigger','cunt','bitch','dick','cock','pussy','slut','whore','retard','fag']
-    if (banned.some(w => val.toLowerCase().includes(w))) return 'Username not allowed'
-    return ''
-  }
-
   const handleGoogle = async () => {
     await supabase.auth.signInWithOAuth({
       provider: 'google',
@@ -77,7 +68,7 @@ export default function SignupPage() {
     setSaving(true)
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) { router.push('/signup'); return }
-    const { error: dbErr } = await supabase.from('profiles').upsert({ id: user.id, username, elo: 0 })
+    const { error: dbErr } = await supabase.rpc('claim_username', { p_username: username })
     if (dbErr) { setError('Something went wrong. Try again.'); setSaving(false); return }
     router.push('/')
   }

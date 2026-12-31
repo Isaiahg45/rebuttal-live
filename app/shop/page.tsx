@@ -16,14 +16,15 @@ export default function ShopPage() {
     { amount: 1000, coins: 1000, price: '$29.99', img: '/shop/truck.jpg', label: 'A truck of coins', priceId: 'price_1Tv0787SmeyMcXEqPGEPKZ7q' },
   ]
 
-  const handleBuyCoins = async (priceId: string, coins: number) => {
+  const handleBuyCoins = async (priceId: string) => {
     if (!user) { window.location.href = '/signup'; return }
     setLoadingId(priceId)
     try {
+      const { data: { session } } = await supabase.auth.getSession()
       const res = await fetch('/api/stripe/coins-checkout', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: user.id, username: profile?.username, priceId, coins }),
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token ?? ''}` },
+        body: JSON.stringify({ priceId }),
       })
       const data = await res.json()
       if (data.url) window.location.href = data.url
@@ -43,12 +44,11 @@ export default function ShopPage() {
     if (!confirmed) return
     setLoadingId(itemId)
     try {
-      await supabase.from('profiles').update({ coins: myCoins - cost }).eq('username', profile.username)
       await action()
       await refreshProfile()
       setPurchasedItems(prev => ({ ...prev, [itemId]: true }))
-    } catch (e) {
-      alert('Purchase failed. Please try again.')
+    } catch (e: any) {
+      alert(e?.message ?? 'Purchase failed. Please try again.')
     } finally {
       setLoadingId(null)
     }
@@ -114,7 +114,8 @@ export default function ShopPage() {
       buttonLabel: hasBio ? '✅ Already Unlocked' : `Unlock Bio — 50 💰`,
       onClick: hasBio ? null : async () => {
         await handleCoinPurchase('bio', 50, async () => {
-          await supabase.from('profiles').update({ bio: '' }).eq('username', profile?.username)
+          const { error } = await supabase.rpc('unlock_bio')
+          if (error) throw error
         })
       },
       alreadyOwned: hasBio,
@@ -140,7 +141,8 @@ export default function ShopPage() {
       buttonLabel: hasUnlimitedBuddies ? '✅ Already Unlocked' : `Unlock — 400 💰`,
       onClick: hasUnlimitedBuddies ? null : async () => {
         await handleCoinPurchase('unlimited_buddies', 400, async () => {
-          await supabase.from('profiles').update({ unlimited_buddies: true }).eq('username', profile?.username)
+          const { error } = await supabase.rpc('unlock_unlimited_buddies')
+          if (error) throw error
         })
       },
       alreadyOwned: hasUnlimitedBuddies,
@@ -206,7 +208,7 @@ export default function ShopPage() {
                     </button>
                   ) : (
                     <button
-                      onClick={() => handleBuyCoins(deal.priceId, deal.coins)}
+                      onClick={() => handleBuyCoins(deal.priceId)}
                       disabled={loadingId === deal.priceId}
                       style={{ width: '100%', background: loadingId === deal.priceId ? 'rgba(255,214,10,0.1)' : 'linear-gradient(135deg, rgba(255,214,10,0.15), rgba(255,149,0,0.15))', border: '1px solid rgba(255,214,10,0.4)', borderRadius: '10px', padding: '11px 0', color: '#ffd60a', fontSize: '13px', fontWeight: 700, cursor: loadingId === deal.priceId ? 'not-allowed' : 'pointer', fontFamily: 'DM Sans, sans-serif' }}
                     >

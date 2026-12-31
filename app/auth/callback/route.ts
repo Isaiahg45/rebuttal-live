@@ -37,18 +37,6 @@ export async function GET(request: Request) {
       console.log('Profile check:', profile, 'error:', profileError)
 
       if (!profile?.username) {
-        // Upsert empty profile
-        const { error: upsertError } = await supabase
-          .from('profiles')
-          .upsert({
-            id: session.user.id,
-            elo: 0,
-            wins: 0,
-            losses: 0,
-            debates: 0,
-          }, { onConflict: 'id' })
-
-        console.log('Upsert error:', upsertError)
         return NextResponse.redirect(new URL('/username', requestUrl.origin))
       }
     }

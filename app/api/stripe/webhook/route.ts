@@ -25,14 +25,19 @@ export async function POST(req: NextRequest) {
   switch (event.type) {
     case 'checkout.session.completed': {
       const session = event.data.object as Stripe.Checkout.Session
-      const { username, coins } = session.metadata ?? {}
+      const { kind, supabase_user_id: userId, coins } = session.metadata ?? {}
 
-      // Coin purchase — credit coins to user
-      if (username && coins) {
-        const { data } = await supabase.from('profiles').select('coins').eq('username', username).maybeSingle()
-        const currentCoins = data?.coins ?? 0
-        await supabase.from('profiles').update({ coins: currentCoins + parseInt(coins) }).eq('username', username)
-        console.log(`💰 Credited ${coins} coins to ${username}`)
+      if (kind === 'coins' && userId && session.payment_status === 'paid') {
+        // Stripe can send the same event twice, so this only counts each session once.
+        const { error } = await supabase.rpc('server_credit_coins', {
+          p_session_id: session.id,
+          p_user_id: userId,
+          p_coins: Number(coins),
+        })
+        if (error) {
+          console.error('Could not credit coins:', error.message)
+          return NextResponse.json({ error: 'Could not credit coins' }, { status: 500 }) // Stripe will retry
+        }
       }
       break
     }

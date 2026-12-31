@@ -6,7 +6,9 @@ const cors = require('cors')
 const OpenAI = require('openai')
 const { RtcTokenBuilder, RtcRole } = require('agora-token')
 
+const crypto = require('crypto')
 const app = express()
+app.set('trust proxy', 1) // Railway's proxy: rate-limit by the visitor's address, not the proxy's
 app.use(cors())
 
 const rateLimit = require('express-rate-limit')
@@ -20,12 +22,37 @@ app.use(rateLimit({
 const httpServer = http.createServer(app)
 const openai = new OpenAI.OpenAI({ apiKey: process.env.OPENAI_API_KEY })
 
+process.on('unhandledRejection', e => console.error('Unhandled rejection:', e))
+
 const io = new Server(httpServer, {
-  cors: { origin: '*', methods: ['GET', 'POST'] }
+  cors: { origin: '*', methods: ['GET', 'POST'] },
+  maxHttpBufferSize: 100 * 1024,
 })
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY
+
+// Call a Postgres function with the service role. Returns its result, or null
+// if it failed (the reason is logged).
+async function supabaseRpc(fn, args) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      headers: {
+        'apikey': SUPABASE_KEY,
+        'Authorization': `Bearer ${SUPABASE_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(args),
+    })
+    const text = await res.text()
+    if (!res.ok) { console.log(`RPC ${fn} failed: ${res.status} ${text}`); return null }
+    return text ? JSON.parse(text) : true
+  } catch (e) {
+    console.log(`RPC ${fn} error:`, e.message)
+    return null
+  }
+}
 
 async function supabaseRest(path, method = 'GET', body = null) {
   try {
@@ -130,6 +157,7 @@ async function resolveVerifiedEmail(token) {
       return null
     }
     console.log(`🔒 Admin check: resolved email "${data.email.toLowerCase()}" — currently allowed: ${JSON.stringify(adminSettings.adminEmails)}`)
+    if (!data.email_confirmed_at) return null // anyone can type an admin's email at signup
     return data.email.toLowerCase()
   } catch (e) {
     console.log('🔒 Admin check: request to Supabase failed —', e.message)
@@ -144,6 +172,115 @@ async function isAdminToken(token) {
   return !!email && adminSettings.adminEmails.map(e => e.toLowerCase()).includes(email)
 }
 
+
+// ─── Who is this socket? ───────────────────────────────────────
+// The browser sends its Supabase token when it connects. We look up the real
+// account once and use that name for everything the socket does, so nobody can
+// play, chat or dodge a ban by typing someone else's username.
+async function resolveProfile(token) {
+  if (!token) return null
+  try {
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+      headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${token}` },
+    })
+    if (!res.ok) return null
+    const user = await res.json()
+    if (!user?.id) return null
+    const rows = await supabaseRest(`profiles?id=eq.${encodeURIComponent(user.id)}&select=username,elo,banned`)
+    const profile = rows?.[0]
+    if (!profile?.username) return null
+    if (profile.banned) bannedUsernames.add(profile.username)
+    return { id: user.id, username: profile.username, elo: profile.elo ?? 0, banned: !!profile.banned }
+  } catch (e) {
+    console.log('Could not resolve socket user:', e.message)
+    return null
+  }
+}
+
+const GUEST_NAME = /^guest\d{1,6}$/
+
+// Secret handed to each connected browser so it can use the paid-for HTTP
+// endpoints (transcription, roast cards, call tokens). Dies with the socket.
+const tickets = new Map() // ticket -> { socketId, hits: { [name]: timestamps[] } }
+
+function requireTicket(name, maxPerMinute) {
+  return (req, res, next) => {
+    const ticket = tickets.get(req.get('x-rebuttal-ticket') || '')
+    if (!ticket || !io.sockets.sockets.has(ticket.socketId)) {
+      return res.status(401).json({ error: 'Not connected to a debate.' })
+    }
+    const now = Date.now()
+    const hits = (ticket.hits[name] || []).filter(t => now - t < 60 * 1000)
+    if (hits.length >= maxPerMinute) return res.status(429).json({ error: 'Too many requests, slow down.' })
+    hits.push(now)
+    ticket.hits[name] = hits
+    req.socketId = ticket.socketId
+    next()
+  }
+}
+
+io.use(async (socket, next) => {
+  socket.data.profile = await resolveProfile(socket.handshake.auth?.token)
+  next()
+})
+
+// ─── Final results ─────────────────────────────────────────────
+// The server is the only thing that awards ELO, wins and bet winnings.
+function eloDeltaFor(place, totalPlayers, { winnerElo, secondElo, thirdElo, loserBase }) {
+  if (place === 0) return winnerElo
+  if (totalPlayers <= 6) {
+    const f = place / (totalPlayers - 1)
+    return -Math.round(loserBase * (0.4 + f * 0.6))
+  }
+  if (place === 1) return secondElo
+  if (place === 2) return thirdElo
+  const f = (place - 2) / (totalPlayers - 3)
+  return -Math.round(loserBase * (0.3 + f * 0.7))
+}
+
+// Call once when a room ends. Returns { username: eloChange } for the browsers
+// to display. Safe to call twice: the second call does nothing.
+function settleRoom(room, standings, eloChanges, { draw = false, forfeitUsername = null } = {}) {
+  if (room.settledDeltas) return room.settledDeltas
+  const deltas = {}
+  room.settledDeltas = deltas
+  settleBets(room, draw || room.isSkit ? null : standings[0]?.username)
+  if (room.isSkit) return deltas
+
+  // Bots keep their own ELO (see runBot).
+  const bots = new Set(Object.entries(room.players)
+    .filter(([key]) => key.startsWith('bot_'))
+    .map(([, p]) => p.username))
+
+  standings.forEach((player, place) => {
+    if (!player?.username) return
+    const delta = draw ? 0 : eloDeltaFor(place, standings.length, eloChanges)
+    deltas[player.username] = delta
+    if (bots.has(player.username) || GUEST_NAME.test(player.username)) return
+
+    const won = !draw && place === 0
+    supabaseRpc('server_apply_result', { p_username: player.username, p_elo_delta: delta, p_won: won })
+    recordDebateResult({
+      username: player.username,
+      opponents: standings.filter(p => p.username !== player.username).map(p => p.username),
+      topic: room.topic,
+      roomType: room.type,
+      result: draw ? 'draw'
+        : forfeitUsername ? (player.username === forfeitUsername ? 'forfeit_by' : 'forfeit_against')
+        : won ? 'win' : 'loss',
+      eloChange: delta,
+      instanceId: room.instanceId,
+    })
+  })
+  return deltas
+}
+
+// winner = null gives everyone their coins back.
+function settleBets(room, winner) {
+  if (!room.bets || room.betsSettled) return
+  room.betsSettled = true
+  supabaseRpc('server_settle_bets', { p_room_id: room.instanceId, p_winner: winner ?? null })
+}
 
 // ─── Constants ─────────────────────────────────────────────────
 const TARGET_AVAILABLE = 4
@@ -652,7 +789,7 @@ function getTopicForType(type) {
 }
 
 // ─── Room management ───────────────────────────────────────────
-const rooms = {}
+const rooms = Object.create(null)
 const totdScores = {}
 let roomCounter = 0
 let pendingRoomCreations = 0
@@ -850,6 +987,14 @@ function calculateEloChanges(type, playerCount, duration, winnerEloVal = null, l
     loserBase,
   }
 }
+// Custom voice rooms play for the stake their creator picked.
+function vcEloChanges(room, standings) {
+  if (room.isCustom && room.eloStake) {
+    return { winnerElo: room.eloStake, secondElo: 0, thirdElo: 0, loserBase: room.eloStake }
+  }
+  return calculateEloChanges('vc', 2, room.duration, standings[0]?.elo ?? 0, standings[1]?.elo ?? 0)
+}
+
 function checkForAutoWin(roomId) {
   const room = rooms[roomId]
   if (!room || room.status !== 'active' || room.instanceId === 'topic_of_the_day') return false
@@ -864,7 +1009,7 @@ function checkForAutoWin(roomId) {
   const allSorted = Object.values(room.players).sort((a, b) => b.score - a.score)
   const standings = [winner, ...allSorted.filter(p => p.username !== winner.username)]
   const eloChanges = calculateEloChanges(room.type, 2, room.duration, winner.elo ?? 0, 0)
-  io.to(roomId).emit('debate_ended', { standings, eloChanges, type: room.type, autoWin: true })
+  io.to(roomId).emit('debate_ended', { standings, eloChanges, eloDeltas: settleRoom(room, standings, eloChanges), type: room.type, autoWin: true })
   console.log(`🏆 Auto-win: ${winner.username} — last real player in "${room.topic}"`)
   if (!room.isCustom) scheduleRoom(room.type)
   return true
@@ -1119,7 +1264,7 @@ setInterval(() => {
           } else {
             room.status = 'starting'
             room.startCountdown = 3
-          io.to(instanceId).emit('vc_starting', {
+          io.to(room.instanceId).emit('vc_starting', {
             startCountdown: 3,
             players: Object.values(room.players),
           })
@@ -1304,6 +1449,7 @@ setInterval(() => {
                 io.to(room.instanceId).emit('debate_ended', {
                   standings: allSorted,
                   eloChanges: { winnerElo: 0, secondElo: 0, thirdElo: 0, loserBase: 0 },
+                  eloDeltas: settleRoom(room, allSorted, {}, { draw: true }),
                   type: room.type,
                   draw: true,
                 })
@@ -1337,8 +1483,10 @@ setInterval(() => {
                 if (b.username === winner) return 1
                 return b.score - a.score
               })
-              const eloChanges = calculateEloChanges(room.type, 2, room.duration, allSorted[0]?.elo ?? 0, allSorted[1]?.elo ?? 0)
-              io.to(room.instanceId).emit('debate_ended', { standings: allSorted, eloChanges, type: room.type, suddenDeathWinner: winner })
+              const eloChanges = room.isCustom && room.eloStake
+                ? { winnerElo: room.eloStake, secondElo: 0, thirdElo: 0, loserBase: room.eloStake }
+                : calculateEloChanges(room.type, 2, room.duration, allSorted[0]?.elo ?? 0, allSorted[1]?.elo ?? 0)
+              io.to(room.instanceId).emit('debate_ended', { standings: allSorted, eloChanges, eloDeltas: settleRoom(room, allSorted, eloChanges), type: room.type, suddenDeathWinner: winner })
               if (!room.isCustom) scheduleRoom(room.type)
             }
           }
@@ -1376,55 +1524,17 @@ setInterval(() => {
         totalDebatesCompleted++
         supabaseRest('rpc/increment_debates', 'POST').catch(() => {})
 
-        // Custom rooms: server applies ELO directly to Supabase
-        if (room.isCustom && room.eloStake) {
-          const stake = room.eloStake
-          const eloChanges = { winnerElo: stake, secondElo: 0, thirdElo: 0, loserBase: stake }
-
-          // Apply ELO server-side for each player
-          for (let i = 0; i < sorted.length; i++) {
-            const player = sorted[i]
-            if (!player.username || player.username.startsWith('guest')) continue
-            const delta = i === 0 ? stake : -stake
-            const isWinner = i === 0
-            supabaseRest(
-              `profiles?username=eq.${encodeURIComponent(player.username)}`,
-              'GET'
-            ).then(data => {
-              if (!data?.[0]) return
-              supabaseRest(
-                `profiles?username=eq.${encodeURIComponent(player.username)}`,
-                'PATCH',
-                {
-                  elo: (data[0].elo ?? 0) + delta,
-                  wins: isWinner ? (data[0].wins ?? 0) + 1 : (data[0].wins ?? 0),
-                  debates: (data[0].debates ?? 0) + 1,
-                }
-              ).catch(() => {})
-              const opponents = sorted.filter(p => p.username !== player.username).map(p => p.username)
-              recordDebateResult({ username: player.username, opponents, topic: room.topic, roomType: room.type, result: isWinner ? 'win' : 'loss', eloChange: delta, instanceId: room.instanceId })
-            }).catch(() => {})
-          }
-
-          io.to(room.instanceId).emit('debate_ended', {
-            standings: sorted,
-            eloChanges,
-            type: room.type,
-            customStake: stake,
-            serverHandledElo: true, // tell client not to recalculate
-          })
-          console.log(`🏁 Custom ended: "${room.topic}" — winner +${stake}, loser -${stake} ELO`)
-        } else {
-          const winnerEloVal = sorted[0]?.elo ?? 0
-const loserEloVal = sorted.length > 1 ? Math.round(sorted.slice(1).reduce((s, p) => s + (p.elo ?? 0), 0) / (sorted.length - 1)) : 0
-const eloChanges = calculateEloChanges(room.type, sorted.length, room.duration, winnerEloVal, loserEloVal)
-io.to(room.instanceId).emit('debate_ended', {
-            standings: sorted,
-            eloChanges,
-            type: room.type,
-          })
-          console.log(`🏁 Ended: "${room.topic}" — ${sorted.length} players, winner +${eloChanges.winnerElo} ELO`)
-        }
+        const loserEloVal = sorted.length > 1 ? Math.round(sorted.slice(1).reduce((t, p) => t + (p.elo ?? 0), 0) / (sorted.length - 1)) : 0
+        const eloChanges = room.isCustom && room.eloStake
+          ? { winnerElo: room.eloStake, secondElo: 0, thirdElo: 0, loserBase: room.eloStake }
+          : calculateEloChanges(room.type, sorted.length, room.duration, sorted[0]?.elo ?? 0, loserEloVal)
+        io.to(room.instanceId).emit('debate_ended', {
+          standings: sorted,
+          eloChanges,
+          eloDeltas: settleRoom(room, sorted, eloChanges),
+          type: room.type,
+        })
+        console.log(`🏁 Ended: "${room.topic}" — ${sorted.length} players, winner +${eloChanges.winnerElo} ELO`)
       }
     }
   })
@@ -1434,7 +1544,9 @@ io.to(room.instanceId).emit('debate_ended', {
   const now = Date.now()
   Object.keys(rooms).forEach(id => {
     if (id === 'topic_of_the_day') return
-    if (rooms[id].status === 'ended' && now - rooms[id].createdAt > 30000) delete rooms[id]
+    if (rooms[id].status !== 'ended') return
+    settleBets(rooms[id], null) // no result was ever declared: refund
+    if (now - rooms[id].createdAt > 30000) delete rooms[id]
   })
 
   // Deduplicate custom rooms — keep only the oldest waiting room per createdBy+topic
@@ -1489,7 +1601,7 @@ return { isRedundant: maxSimilarity >= 0.85, similarity: maxSimilarity }}
 
 // ─── Argument scoring ──────────────────────────────────────────
 // priorMessages: array of strings (this player's previous argument texts in this room)
-async function scoreArgument(text, topic, roomType, priorMessages = [], side = null) {  const hardSlurs = /\b(nigger|nigga|faggot|chink|spic|kike|wetback|tranny)\b/i.test(text)
+async function scoreArgument(text, topic, roomType, priorMessages = [], side = null) {  const hardSlurs = new RegExp(`\\b(${Buffer.from('bmlnZ2VyfG5pZ2dhfGZhZ2dvdHxjaGlua3xzcGljfGtpa2V8d2V0YmFja3x0cmFubnk=', 'base64')})\\b`, 'i').test(text)
   if (hardSlurs) return { score: -10, feedback: 'Slur detected. Hard penalty applied.' }
   if (text.trim().length < 15) return { score: 0, feedback: 'Too brief to evaluate.' }
 
@@ -1593,6 +1705,54 @@ io.on('connection', (socket) => {
   let isSpectator = false
   let presenceUsername = null
 
+  // A bad message must never take the server down. Every handler below runs
+  // inside this wrapper, which logs the error and carries on.
+  const listen = socket.on.bind(socket)
+  socket.on = (event, handler) => listen(event, async (...args) => {
+    try {
+      await handler(...args)
+    } catch (e) {
+      console.error(`Error in "${event}":`, e.message)
+    }
+  })
+
+  const profile = socket.data.profile // null for guests
+  let guestName = null
+
+  const ticket = crypto.randomBytes(24).toString('hex')
+  tickets.set(ticket, { socketId: socket.id, hits: {} })
+  socket.on('disconnect', () => tickets.delete(ticket))
+  socket.emit('api_ticket', ticket)
+
+  // Runs before every event below. Swaps in the verified name and ELO, so
+  // handlers can trust `username` and `elo`. Admin events are skipped: there
+  // `username` can mean the person being acted on, and each one checks the
+  // admin's token itself.
+  let recentEvents = []
+  socket.use(([event, payload], next) => {
+    // More than any real player sends: at most 60 events every 5 seconds.
+    const now = Date.now()
+    recentEvents = recentEvents.filter(t => now - t < 5000)
+    if (recentEvents.length >= 60) return
+    recentEvents.push(now)
+
+    if (event.startsWith('admin_') || !payload || typeof payload !== 'object' || !('username' in payload)) return next()
+    if (profile && !GUEST_NAME.test(payload.username || '')) {
+      payload.username = profile.username
+      if ('elo' in payload) payload.elo = profile.elo
+      return next()
+    }
+    if (!guestName && GUEST_NAME.test(payload.username || '')) guestName = payload.username
+    if (!guestName || payload.username !== guestName) {
+      if (event !== 'presence_identify') socket.emit('error', { message: 'Your session has expired. Please sign in again.' })
+      return // drop it
+    }
+    if ('elo' in payload) payload.elo = 0
+    next()
+  })
+
+  const inRoom = (room) => !!room?.players?.[socket.id]
+
   socket.emit('rooms_update', getRoomList())
 
   // ── Online presence ─────────────────────────────────────────────
@@ -1665,7 +1825,7 @@ io.on('connection', (socket) => {
       }
       socket.emit('join_as_spectator', { instanceId }); return
     }
-if (room.eloRequired > 0 && elo < room.eloRequired) { socket.emit('error', { message: `You need ${room.eloRequired}+ ELO to join.` }); return }    if (Object.keys(room.players).length >= room.maxPlayers) { socket.emit('error', { message: 'Room is full.' }); return }
+if (room.eloRequired > 0 && elo < room.eloRequired && !room.buyIns?.has(username)) { socket.emit('error', { message: `You need ${room.eloRequired}+ ELO to join.` }); return }    if (Object.keys(room.players).length >= room.maxPlayers) { socket.emit('error', { message: 'Room is full.' }); return }
 
     // Password check for private rooms
     if (room.isPrivate && room.password) {
@@ -1702,7 +1862,12 @@ if (room.eloRequired > 0 && elo < room.eloRequired) { socket.emit('error', { mes
 
   // ── Create custom room ────────────────────────────────────────
 socket.on('create_custom_room', async ({ username, topic, duration, eloStake, isPrivate, password, debateType, maxPlayers: requestedMaxPlayers, token }) => {
-    if (!username) { socket.emit('error', { message: 'Must be logged in.' }); return }
+    if (!profile) { socket.emit('error', { message: 'Must be logged in.' }); return }
+    topic = typeof topic === 'string' ? topic.slice(0, 300) : ''
+    eloStake = Math.min(100, Math.max(5, Math.round(Number(eloStake)) || 25))
+    if (duration !== 'unlimited' && duration !== 0) {
+      duration = duration ? Math.min(3600, Math.max(60, Math.round(Number(duration)) || 300)) : undefined
+    }
     if (bannedUsernames.has(username)) { socket.emit('error', { message: 'Your account has been banned.' }); return }
     if (!topic || topic.trim().length < 10) { socket.emit('error', { message: 'Topic must be at least 10 characters.' }); return }
     if (isPrivate && !password) { socket.emit('error', { message: 'Private rooms need a password.' }); return }
@@ -1745,7 +1910,7 @@ socket.on('create_custom_room', async ({ username, topic, duration, eloStake, is
       topic: topic.trim(),
       duration: resolvedDuration,
       eloRequired: 0,
-      eloStake: eloStake || 25,
+      eloStake,
       maxPlayers,
       players: {},
       spectators: {},
@@ -1784,10 +1949,13 @@ socket.on('create_custom_room', async ({ username, topic, duration, eloStake, is
   })
 
   // ── Spectate text room ────────────────────────────────────────
-  socket.on('spectate_room', ({ instanceId, username }) => {
+  socket.on('spectate_room', ({ instanceId, username, password }) => {
     const room = rooms[instanceId]
     if (!room) { socket.emit('error', { message: 'Room not found.' }); return }
     if (room.status === 'ended') { socket.emit('error', { message: 'This debate has ended.' }); return }
+    if (room.isPrivate && room.password && password !== room.password) {
+      socket.emit('error', { message: 'This room is private.' }); return
+    }
 
     currentRoomId = instanceId
     currentUsername = username
@@ -1839,9 +2007,52 @@ socket.emit('message_history', room.messages)
     console.log(`💬 ${username} joined Debate of the Day — "${room.topic}"`)
   })
 
+  // ── Bets ──────────────────────────────────────────────────────
+  // The database takes the coins and records the bet in one step.
+  socket.on('place_bet', async ({ instanceId, target, amount }, reply) => {
+    if (typeof reply !== 'function') return
+    const room = rooms[instanceId]
+    if (!profile) return reply({ error: 'Sign in to place a bet.' })
+    if (bannedUsernames.has(profile.username)) return reply({ error: 'Your account has been banned.' })
+    if (!room || room.status === 'ended' || room.isSkit || instanceId === 'topic_of_the_day') return reply({ error: 'This debate has ended.' })
+    const names = Object.values(room.players).map(p => p.username)
+    if (names.includes(profile.username)) return reply({ error: "You can't bet on a debate you're in." })
+    if (!names.includes(target)) return reply({ error: 'That player is not in this debate.' })
+    if (!Number.isInteger(amount) || amount < 20 || amount > 150) return reply({ error: 'Bets must be 20 to 150 coins.' })
+    if (!room.bets) room.bets = new Set()
+    if (room.bets.has(profile.username)) return reply({ error: 'You already bet on this debate.' })
+    room.bets.add(profile.username)
+    const ok = await supabaseRpc('server_place_bet', {
+      p_username: profile.username, p_target: target, p_room_id: instanceId, p_amount: amount,
+    })
+    if (!ok) { room.bets.delete(profile.username); return reply({ error: 'Not enough coins.' }) }
+    // The debate finished while the coins were being taken: give them back.
+    if (room.betsSettled || room.status === 'ended') {
+      supabaseRpc('server_settle_bets', { p_room_id: instanceId, p_winner: null })
+      return reply({ error: 'This debate just ended. Your coins were returned.' })
+    }
+    reply({ ok: true })
+  })
+
+  // ── Buy into a room you don't have the ELO for ─────────────────
+  socket.on('buy_in', async ({ instanceId }, reply) => {
+    if (typeof reply !== 'function') return
+    const room = rooms[instanceId]
+    if (!profile) return reply({ error: 'Sign in first.' })
+    if (!room || room.status === 'ended') return reply({ error: 'Room not found.' })
+    if (!room.buyIns) room.buyIns = new Set()
+    const short = room.eloRequired - profile.elo
+    if (short <= 0 || room.buyIns.has(profile.username)) return reply({ ok: true })
+    room.buyIns.add(profile.username)
+    const ok = await supabaseRpc('server_spend_coins', { p_username: profile.username, p_amount: short * 30 })
+    if (!ok) { room.buyIns.delete(profile.username); return reply({ error: 'Not enough coins.' }) }
+    reply({ ok: true })
+  })
+
  // ── Lobby chat ────────────────────────────────────────────────
   socket.on('lobby_chat', ({ instanceId, username, text }) => {
-    if (!text?.trim() || !username) return
+    if (typeof text !== 'string' || !text.trim() || !username) return
+    if (!inRoom(rooms[instanceId])) return
     io.to(instanceId).emit('lobby_chat', { username, text: text.trim().slice(0, 200) })
   })
 
@@ -1852,7 +2063,9 @@ socket.emit('message_history', room.messages)
     const room = rooms[instanceId]
     if (!room) return
     if (instanceId !== 'topic_of_the_day' && room.status !== 'active') return
-    if (isSpectator) return
+    if (isSpectator || !inRoom(room)) return
+    if (typeof text !== 'string' || !text.trim()) return
+    text = text.trim().slice(0, 2000)
     const now = Date.now()
     messageTimes.push(now)
     const recent = messageTimes.filter(t => now - t < 10000)
@@ -2039,6 +2252,7 @@ const startCount = room.isVideoArena ? 15 : 3
   socket.on('vc_pay_to_go_first', ({ instanceId }) => {
     const room = rooms[instanceId]
     if (!room || room.type !== 'vc') return
+    if (!inRoom(room)) return
     if (room.vcState.firstSpeakerLocked) {
       socket.emit('vc_error', { message: 'First speaker already locked.' })
       return
@@ -2056,7 +2270,7 @@ const startCount = room.isVideoArena ? 15 : 3
     const room = rooms[instanceId]
     if (!room || room.type !== 'vc') return
     if (room.status !== 'waiting') return
-    if (!['pro', 'con'].includes(side)) return
+    if (!inRoom(room) || !['pro', 'con'].includes(side)) return
     const sides = room.vcState.sides
     // Check if side is already taken by someone else
     const takenBy = Object.entries(sides).find(([sid, s]) => s === side && sid !== socket.id)
@@ -2093,7 +2307,7 @@ const startCount = room.isVideoArena ? 15 : 3
   // ── Arena: add one custom topic (one per player per match) ───────
   socket.on('arena_add_custom_topic', ({ matchId, topic }) => {
     const match = arenaMatches[matchId]
-    if (!match || match.resolved) return
+    if (!match || match.resolved || !match.players.some(p => p.socketId === socket.id)) return
     if (!topic || !topic.trim() || topic.trim().length < 10) return
     if (!match.customTopicsAdded) match.customTopicsAdded = {}
     if (match.customTopicsAdded[socket.id]) return // already used their one
@@ -2105,7 +2319,7 @@ const startCount = room.isVideoArena ? 15 : 3
   // ── Arena: vote on one of the 3 presented topics ────────────────
   socket.on('arena_vote_topic', ({ matchId, topicIndex }) => {
     const match = arenaMatches[matchId]
-    if (!match || match.resolved) return
+    if (!match || match.resolved || !match.players.some(p => p.socketId === socket.id)) return
     if (typeof topicIndex !== 'number' || topicIndex < 0 || topicIndex > 2) return
     match.votes[socket.id] = topicIndex
 
@@ -2150,6 +2364,7 @@ const startCount = room.isVideoArena ? 15 : 3
  socket.on('arena_select_side', ({ matchId, side }) => {
     const record = arenaSideSelections[matchId]
     if (!record || (side !== 'pro' && side !== 'con')) return
+    if (!record.players.some(p => p.socketId === socket.id)) return
     if (record[side]) return // side already taken
     // Don't let same player pick both sides
     const alreadyPicked = (record.pro === socket.id || record.con === socket.id)
@@ -2176,6 +2391,7 @@ const startCount = room.isVideoArena ? 15 : 3
   socket.on('vc_override_go_first', ({ instanceId }) => {
     const room = rooms[instanceId]
     if (!room || room.type !== 'vc') return
+    if (!inRoom(room) || room.vcState.firstSpeakerLocked) return
     const prevPayer = room.players[room.vcState.paidToGoFirst]?.username
     room.vcState.paidToGoFirst = socket.id
     const username = room.players[socket.id]?.username
@@ -2202,6 +2418,7 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
 
     const username = room.players[socket.id]?.username
     if (!username) return
+    transcript = typeof transcript === 'string' ? transcript.slice(0, 5000) : ''
 
    // Use already-paused time if turn ended early, otherwise pause now
     const timeRemainingMs = room._pausedTimeMs ?? (room.debateEndsAt ? room.debateEndsAt - Date.now() : null)
@@ -2297,11 +2514,12 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
             turnDuration: 15,
           })
         } else {
-          const eloChanges = calculateEloChanges('vc', sorted.length, room.duration, sorted[0]?.elo ?? 0, sorted[1]?.elo ?? 0)
+          const eloChanges = vcEloChanges(room, sorted)
           io.to(instanceId).emit('vc_debate_ended', {
             standings: sorted,
             transcripts: room.vcState.transcripts,
             eloChanges,
+            eloDeltas: settleRoom(room, sorted, eloChanges),
           })
           const vcNeeded = TARGET_VC_AVAILABLE - getVCWaitingCount()
           for (let i = 0; i < Math.max(1, vcNeeded); i++) scheduleVCRoom()
@@ -2346,6 +2564,7 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
                 standings: allSorted,
                 transcripts: room.vcState.transcripts,
                 eloChanges: { winnerElo: 0, secondElo: 0, thirdElo: 0, loserBase: 0 },
+                eloDeltas: settleRoom(room, allSorted, {}, { draw: true }),
                 draw: true,
               })
             } else {
@@ -2378,11 +2597,12 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
               if (b.username === winnerUsername) return 1
               return b.score - a.score
             })
-            const eloChanges = calculateEloChanges('vc', 2, room.duration, allSorted[0]?.elo ?? 0, allSorted[1]?.elo ?? 0)
+            const eloChanges = vcEloChanges(room, allSorted)
             io.to(instanceId).emit('vc_debate_ended', {
               standings: allSorted,
               transcripts: room.vcState.transcripts,
               eloChanges,
+              eloDeltas: settleRoom(room, allSorted, eloChanges),
               suddenDeathWinner: winnerUsername,
             })
           }
@@ -2401,7 +2621,8 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
 
   // ── VC live transcript relay ──────────────────────────────────
  socket.on('vc_live_transcript', ({ instanceId, text, username }) => {
-  socket.to(instanceId).emit('vc_live_transcript', { text, username })
+  if (!inRoom(rooms[instanceId]) || typeof text !== 'string') return
+  socket.to(instanceId).emit('vc_live_transcript', { text: text.slice(0, 5000), username })
 })
 
   // ── Admin: end an unlimited-duration debate manually ───────────
@@ -2415,7 +2636,7 @@ socket.on('vc_turn_ended_early', ({ instanceId }) => {
     const winnerEloVal = sorted[0]?.elo ?? 0
     const loserEloVal = sorted.length > 1 ? Math.round(sorted.slice(1).reduce((s, p) => s + (p.elo ?? 0), 0) / (sorted.length - 1)) : 0
     const eloChanges = calculateEloChanges(room.type, sorted.length, room.duration || 300, winnerEloVal, loserEloVal)
-    io.to(instanceId).emit('debate_ended', { standings: sorted, eloChanges, type: room.type, adminEnded: true })
+    io.to(instanceId).emit('debate_ended', { standings: sorted, eloChanges, eloDeltas: settleRoom(room, sorted, eloChanges), type: room.type, adminEnded: true })
     console.log(`🛑 Admin ${username} manually ended "${room.topic}"`)
     io.emit('rooms_update', getRoomList())
   })
@@ -2566,9 +2787,11 @@ emoji: emoji || (isVoice ? '🎙️' : '🎭'), topic: topic || 'Scripted Debate
       if (b.username === winnerUsername) return 1
       return 0
     })
+    const result = eloChanges || { winnerElo: 0, secondElo: 0, thirdElo: 0, loserBase: 0 }
     io.to(instanceId).emit('debate_ended', {
       standings,
-      eloChanges: eloChanges || { winnerElo: 0, secondElo: 0, thirdElo: 0, loserBase: 0 },
+      eloChanges: result,
+      eloDeltas: settleRoom(room, standings, result),
       type: room.type,
       adminOverride: true,
     })
@@ -2579,6 +2802,7 @@ emoji: emoji || (isVoice ? '🎙️' : '🎭'), topic: topic || 'Scripted Debate
   // ── Admin: read/update runtime settings (admin allowlist, toggles) ─
   socket.on('admin_get_settings', async ({ username, token }) => {
     if (!(await isAdminToken(token))) return
+    socket.join('admins')
     socket.emit('admin_settings', adminSettings)
   })
 
@@ -2590,7 +2814,7 @@ emoji: emoji || (isVoice ? '🎙️' : '🎭'), topic: topic || 'Scripted Debate
       if (key in settings) adminSettings[key] = settings[key]
     }
     saveAdminSettings()
-    io.emit('admin_settings', adminSettings) // keep every open admin panel in sync
+    io.to('admins').emit('admin_settings', adminSettings) // keep every open admin panel in sync
     console.log(`⚙️  Admin ${username} updated settings:`, JSON.stringify(settings))
   })
 
@@ -2827,11 +3051,13 @@ emoji: emoji || (isVoice ? '🎙️' : '🎭'), topic: topic || 'Scripted Debate
         const winner = room.players[otherSocketId]
         const loser = room.players[socket.id]
         room.status = 'ended'
-        const eloChanges = calculateEloChanges('vc', 2, room.duration, room.players[otherSocketId]?.elo ?? 0, room.players[socket.id]?.elo ?? 0)
+        const standings = [winner, loser].filter(Boolean)
+        const eloChanges = vcEloChanges(room, standings)
 io.to(currentRoomId).emit('vc_debate_ended', {
-          standings: [winner, loser].filter(Boolean),
+          standings,
           transcripts: room.vcState.transcripts,
           eloChanges,
+          eloDeltas: settleRoom(room, standings, eloChanges, { forfeitUsername: currentUsername }),
           forfeit: true,
           forfeitUsername: currentUsername,
         })
@@ -2873,40 +3099,14 @@ io.to(currentRoomId).emit('vc_debate_ended', {
           const stake = room.eloStake || 25
           const eloChanges = { winnerElo: stake, secondElo: 0, thirdElo: 0, loserBase: stake }
 
-        // Apply ELO server-side directly
-          for (const [p, delta] of [[winner, stake], [loser, -stake]]) {
-            if (!p.username || p.username.startsWith('guest')) continue
-            supabaseRest(`profiles?username=eq.${encodeURIComponent(p.username)}`, 'GET')
-              .then(data => {
-                if (!data?.[0]) return
-                supabaseRest(
-                  `profiles?username=eq.${encodeURIComponent(p.username)}`,
-                  'PATCH',
-                  {
-                    elo: (data[0].elo ?? 0) + delta,
-                    wins: delta > 0 ? (data[0].wins ?? 0) + 1 : (data[0].wins ?? 0),
-                    debates: (data[0].debates ?? 0) + 1,
-                  }
-                ).catch(() => {})
-                const isWinnerSide = delta > 0
-                recordDebateResult({
-                  username: p.username,
-                  opponents: [isWinnerSide ? loser.username : winner.username],
-                  topic: room.topic, roomType: room.type,
-                  result: isWinnerSide ? 'forfeit_against' : 'forfeit_by',
-                  eloChange: delta, instanceId: currentRoomId,
-                })
-              }).catch(() => {})
-          }
-
+          const standings = [winner, loser].filter(Boolean)
           io.to(currentRoomId).emit('debate_ended', {
-            standings: [winner, loser].filter(Boolean),
+            standings,
             eloChanges,
+            eloDeltas: settleRoom(room, standings, eloChanges, { forfeitUsername: currentUsername }),
             type: room.type,
             forfeit: true,
             forfeitUsername: currentUsername,
-            customStake: stake,
-            serverHandledElo: true,
           })
           console.log(`⚔️ Custom forfeit: ${currentUsername} left — ${winner.username} wins ±${stake} ELO`)
         } else {
@@ -2941,47 +3141,17 @@ io.to(currentRoomId).emit('vc_debate_ended', {
           .sort((a, b) => b.score - a.score)
         if (sorted.length > 0 && Object.keys(room.players).length <= 2) {
           room.status = 'ended'
-          const allPlayers = Object.values(room.players).sort((a, b) => b.score - a.score)
-
-          if (room.isCustom && room.eloStake) {
-            const stake = room.eloStake
-            const eloChanges = { winnerElo: stake, secondElo: 0, thirdElo: 0, loserBase: stake }
-            // Apply ELO server-side
-            for (const [p, delta] of [[allPlayers[0], stake], [allPlayers[1], -stake]]) {
-              if (!p || !p.username || p.username.startsWith('guest')) continue
-              supabaseRest(`profiles?username=eq.${encodeURIComponent(p.username)}`, 'GET')
-                .then(data => {
-                  if (!data?.[0]) return
-                  supabaseRest(
-                    `profiles?username=eq.${encodeURIComponent(p.username)}`,
-                    'PATCH',
-                    {
-                      elo: (data[0].elo ?? 0) + delta,
-                      wins: delta > 0 ? (data[0].wins ?? 0) + 1 : (data[0].wins ?? 0),
-                      debates: (data[0].debates ?? 0) + 1,
-                    }
-                  ).catch(() => {})
-                }).catch(() => {})
-            }
-            io.to(currentRoomId).emit('debate_ended', {
-              standings: allPlayers,
-              eloChanges,
-              type: room.type,
-              forfeit: true,
-              forfeitUsername: currentUsername,
-              customStake: stake,
-              serverHandledElo: true,
-            })
-          } else {
-            const eloChanges = calculateEloChanges(room.type, 2, room.duration, allPlayers[0]?.elo ?? 0, allPlayers[1]?.elo ?? 0)
-io.to(currentRoomId).emit('debate_ended', {
-  standings: allPlayers,
-  eloChanges,
-  type: room.type,
-  forfeit: true,
-              forfeitUsername: currentUsername,
-            })
-          }
+          // Whoever stayed wins, whatever the score was.
+          const allPlayers = [...sorted, room.players[socket.id]].filter(Boolean)
+          const eloChanges = calculateEloChanges(room.type, 2, room.duration, allPlayers[0]?.elo ?? 0, allPlayers[1]?.elo ?? 0)
+          io.to(currentRoomId).emit('debate_ended', {
+            standings: allPlayers,
+            eloChanges,
+            eloDeltas: settleRoom(room, allPlayers, eloChanges, { forfeitUsername: currentUsername }),
+            type: room.type,
+            forfeit: true,
+            forfeitUsername: currentUsername,
+          })
           console.log(`🏁 2-player forfeit: ${currentUsername} left — ${sorted[0].username} wins`)
         }
         // 3+ player rooms: debate continues, leaver just loses ELO (handled client-side via standings)
@@ -3003,29 +3173,10 @@ io.to(currentRoomId).emit('debate_ended', {
       if (!room.isCustom) scheduleRoom(room.type)
     }
 
-    // Deduct ELO server-side for real players who forfeited — but only for
-    // genuine 1v1 forfeits. In 3+ player rooms the debate continues without
-    // the leaver, so a flat "lost a 1v1" penalty doesn't reflect a dropped
-    // connection the same way it reflects a deliberate quit.
-    const originalPlayerCount = remainingCount + 1
-    if (wasActive && !room.isCustom && currentUsername && !currentUsername.startsWith('guest')) {
-      if (originalPlayerCount === 2) {
-        const loss = calculateEloChanges(room.type, 2, room.duration).loserBase
-        supabaseRest(`profiles?username=eq.${encodeURIComponent(currentUsername)}`, 'GET').then(data => {
-          if (!data?.[0]) return
-          const newElo = (data[0].elo ?? 0) - loss
-          supabaseRest(`profiles?username=eq.${encodeURIComponent(currentUsername)}`, 'PATCH', {
-            elo: newElo,
-            debates: (data[0].debates ?? 0) + 1,
-          }).catch(() => {})
-          console.log(`🏳️ Forfeit deduction: ${currentUsername} ${data[0].elo} → ${newElo} (-${loss})`)
-          recordDebateResult({ username: currentUsername, opponents: [], topic: room.topic, roomType: room.type, result: 'forfeit_by', eloChange: -loss, instanceId: currentRoomId })
-        }).catch(() => {})
-      } else {
-        // 3+ player room — don't flat-penalize a dropped connection.
-        console.log(`🔌 ${currentUsername} disconnected from a ${originalPlayerCount}-player room — no ELO penalty applied`)
-        recordDebateResult({ username: currentUsername, opponents: [], topic: room.topic, roomType: room.type, result: 'forfeit_by', eloChange: 0, instanceId: currentRoomId })
-      }
+    // Leaving a 1v1 is settled above. In 3+ player rooms the debate carries on,
+    // and a dropped connection costs nothing.
+    if (wasActive && remainingCount >= 2 && currentUsername) {
+      recordDebateResult({ username: currentUsername, opponents: [], topic: room.topic, roomType: room.type, result: 'forfeit_by', eloChange: 0, instanceId: currentRoomId })
     }
 
     delete room.players[socket.id]
@@ -3511,8 +3662,24 @@ async function boot() {
 
 // ─── Routes ────────────────────────────────────────────────────
 
-app.get('/api/agora-token', (req, res) => {
+// Only hand out call tokens for the debate or match this person is really in.
+function mayJoinCall(socketId, channelName, password) {
+  if (rooms[channelName]?.type === 'vc') {
+    const room = rooms[channelName]
+    if (room.status === 'ended') return false
+    // The page joins the call just before it joins the room, so allow a free seat.
+    return !!room.players[socketId] || (Object.keys(room.players).length < 2 && (!room.isPrivate || password === room.password))
+  }
+  const match = String(channelName).match(/^arena_preview_(.+)$/)
+  if (!match) return false
+  const players = arenaMatches[match[1]]?.players || arenaSideSelections[match[1]]?.players || []
+  return players.some(p => p.socketId === socketId)
+}
+
+app.get('/api/agora-token', requireTicket('call', 10), (req, res) => {
   const { channelName, uid } = req.query
+  if (typeof channelName !== 'string' || !/^\d{1,9}$/.test(uid || '')) return res.status(400).json({ error: 'Bad request.' })
+  if (!mayJoinCall(req.socketId, channelName, req.get('x-room-password'))) return res.status(403).json({ error: 'You are not in this call.' })
   const appId = process.env.NEXT_PUBLIC_AGORA_APP_ID
   const appCertificate = process.env.AGORA_APP_CERTIFICATE
   const expirationTimeInSeconds = 3600
@@ -3523,40 +3690,7 @@ app.get('/api/agora-token', (req, res) => {
   )
   res.json({ token })
 })
-app.post('/api/roast-card', express.json(), async (req, res) => {
-  try {
-    const { topic, winner, loser, winnerScore, loserScore, transcripts } = req.body
-    const transcriptText = (transcripts || [])
-      .filter(t => t.username !== '— system —')
-      .map(t => `${t.username} (Turn ${t.turnNumber}): "${t.text}" [${t.score} pts]`)
-      .join('\n')
-
-    const result = await Promise.race([
-      openai.chat.completions.create({
-        model: 'gpt-4o-mini',
-        max_tokens: 200,
-        messages: [{
-          role: 'system',
-          content: `You are a savage but hilarious AI debate judge writing a shareable roast card. Be brutally funny, specific, and punchy. Max 3 sentences total. Format exactly like this:
-🏆 WINNER: [one sentence roasting the winner's style — even winners get roasted]
-💀 LOSER: [one sentence absolutely demolishing the loser's performance]
-⚖️ AI VERDICT: [one sentence final hot take on the whole debate]
-
-Be specific about what they actually said. Use humor. Be memorable and shareable.`
-        }, {
-          role: 'user',
-          content: `Topic: "${topic}"\nWinner: ${winner} (${winnerScore} pts)\nLoser: ${loser} (${loserScore} pts)\n\nTranscript:\n${transcriptText || 'No transcript available.'}`
-        }]
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000))
-    ])
-    res.json({ roast: result.choices[0].message.content.trim() })
-  } catch (e) {
-    console.error('Roast card error:', e.message)
-    res.json({ roast: `🏆 WINNER: ${winner} somehow won this debate.\n💀 LOSER: ${loser} had a tough day at the office.\n⚖️ AI VERDICT: The AI judge has seen better debates. Keep practicing.` })
-  }
-})
-app.post('/api/roast-card', express.json(), async (req, res) => {
+app.post('/api/roast-card', requireTicket('roast', 3), express.json({ limit: '50kb' }), async (req, res) => {
   try {
     const { topic, standings, transcripts } = req.body
     if (!topic || !standings) return res.json({ roast: null })
@@ -3620,9 +3754,9 @@ boot()
 httpServer.listen(3001, () => console.log('🚀 Socket server running on port 3001'))
 // ─── Transcribe endpoint ────────────────────────────────────────
 const multer = require('multer')
-const upload = multer({ storage: multer.memoryStorage() })
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } })
 
-app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
+app.post('/api/transcribe', requireTicket('transcribe', 10), upload.single('audio'), async (req, res) => {
   try {
     const buffer = req.file?.buffer
     console.log('Transcribe hit — size:', buffer?.length)

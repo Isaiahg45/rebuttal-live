@@ -3,8 +3,9 @@ import Nav from '../components/Nav'
 import { useState, useEffect, useRef, type CSSProperties } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useRouter } from 'next/navigation'
-import { io } from 'socket.io-client'
 import { supabase } from '../../lib/supabase'
+import type { Socket } from 'socket.io-client'
+import { connectSocket } from '../../lib/socket'
 
 interface RoomData {
   instanceId: string
@@ -193,10 +194,12 @@ export default function RebutPage() {
   const [roomMessages, setRoomMessages] = useState<Record<string, ChatMsg[]>>({})
   const [endedRooms, setEndedRooms] = useState<Record<string, EndedRoom>>({})
   const prevLiveRef = useRef<Map<string, RoomData>>(new Map())
+  const socketRef = useRef<Socket | null>(null)
   const guestName = useRef('guest' + Math.floor(1000 + Math.random() * 9000)).current
 
   useEffect(() => {
-    const s = io('https://rebuttal-live-production-3388.up.railway.app', { transports: ['websocket', 'polling'] })
+    const s = connectSocket()
+    socketRef.current = s
     s.on('connect', () => setConnected(true))
     s.on('disconnect', () => setConnected(false))
     s.on('rooms_update', (data: RoomData[]) => {
@@ -291,8 +294,8 @@ const live = rooms.filter(r => r.status === 'active' && r.type !== 'worldcup')
       }
       const confirmed = window.confirm(`Not enough ELO to join.\n\nYou're ${eloShortfall} ELO short — buy yourself in for ${coinCost} 💰 Rebut coins?\n\nYou have ${myCoins} coins.`)
       if (!confirmed) return
-      const { error: coinErr } = await supabase.from('profiles').update({ coins: myCoins - coinCost }).eq('username', profile!.username)
-      if (coinErr) { alert('Failed to deduct coins. Try again.'); return }
+      const result = await socketRef.current?.emitWithAck('buy_in', { instanceId: room.instanceId })
+      if (!result?.ok) { alert(result?.error ?? 'Could not buy in. Try again.'); return }
       // ELO requirement satisfied via coin buy-in — fall through to normal join below
     }
     if (user) {
