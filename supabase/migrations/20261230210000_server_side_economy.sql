@@ -182,10 +182,16 @@ RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   WHERE username = p_username;
 $$;
 
+ALTER TABLE public.bets ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now();
+
+-- At most 5 bets a day, so second accounts can't be used to mint coins.
 CREATE OR REPLACE FUNCTION public.server_place_bet(p_username text, p_target text, p_room_id text, p_amount integer)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
   IF p_amount NOT BETWEEN 20 AND 150 THEN RETURN false; END IF;
+  PERFORM 1 FROM profiles WHERE username = p_username FOR UPDATE;
+  IF (SELECT count(*) FROM bets WHERE bettor_username = p_username AND status <> 'refunded'
+      AND created_at > now() - interval '1 day') >= 5 THEN RETURN false; END IF;
   IF NOT server_spend_coins(p_username, p_amount) THEN RETURN false; END IF;
   INSERT INTO bets (bettor_username, target_username, room_id, amount, status)
   VALUES (p_username, p_target, p_room_id, p_amount, 'pending');
