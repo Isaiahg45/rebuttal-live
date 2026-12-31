@@ -3,8 +3,8 @@ import { useState, useEffect, useRef, Suspense } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Nav from '../components/Nav'
-import { io } from 'socket.io-client'
 import { supabase } from '../../lib/supabase'
+import { connectSocket } from '../../lib/socket'
 
 function CreateChallengeContent() {
   const { user, profile, loading } = useAuth()
@@ -69,8 +69,7 @@ function CreateChallengeContent() {
     setCreating(true)
     creatingRef.current = true
 
-    const socket = io('https://rebuttal-live-production-3388.up.railway.app', {
-      transports: ['websocket', 'polling'],
+    const socket = connectSocket({
       reconnection: false, // don't reconnect — one shot only
     })
 

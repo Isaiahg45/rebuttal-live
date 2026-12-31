@@ -1,27 +1,25 @@
 import { NextRequest, NextResponse } from 'next/server'
 import Stripe from 'stripe'
-import { createClient } from '@supabase/supabase-js'
+import { getRequestUser, supabaseAdmin as supabase } from '../../../../lib/requireUser'
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY ?? '', {
   apiVersion: '2026-05-27.dahlia',
 })
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-)
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId, username } = await req.json()
-    if (!userId || !username) return NextResponse.json({ error: 'Missing user info' }, { status: 400 })
+    const user = await getRequestUser(req)
+    if (!user) return NextResponse.json({ error: 'Please sign in.' }, { status: 401 })
+    const userId = user.id
 
     // Check if user already has a Stripe customer ID
     const { data: profile } = await supabase
       .from('profiles')
-      .select('stripe_customer_id')
+      .select('username, stripe_customer_id')
       .eq('id', userId)
       .maybeSingle()
 
+    const username = profile?.username ?? ''
     let customerId = profile?.stripe_customer_id
 
     if (!customerId) {
@@ -45,6 +43,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ url: session.url })
   } catch (err: any) {
     console.error('Stripe checkout error:', err)
-    return NextResponse.json({ error: err.message }, { status: 500 })
+    return NextResponse.json({ error: 'Could not start checkout.' }, { status: 500 })
   }
 }

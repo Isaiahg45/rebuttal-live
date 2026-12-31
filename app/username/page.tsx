@@ -4,6 +4,7 @@ import { supabase } from '../../lib/supabase'
 import { useAuth } from '../context/AuthContext'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
+import { validateUsername } from '../../lib/username'
 
 export default function UsernamePage() {
   const router = useRouter()
@@ -22,7 +23,7 @@ export default function UsernamePage() {
 
   useEffect(() => {
     if (!username) { setAvailable(null); setError(''); return }
-    const err = validate(username)
+    const err = validateUsername(username)
     if (err) { setError(err); setAvailable(null); return }
     setError('')
     const timer = setTimeout(async () => {
@@ -38,32 +39,11 @@ export default function UsernamePage() {
     return () => clearTimeout(timer)
   }, [username])
 
-  const validate = (val: string) => {
-    if (val.length < 3) return 'At least 3 characters'
-    if (val.length > 16) return 'Max 16 characters'
-    if (/\s/.test(val)) return 'No spaces allowed'
-    if (!/^[a-zA-Z0-9_]+$/.test(val)) return 'Letters, numbers, underscores only'
-    const banned = ['fuck','shit','nigga','nigger','cunt','bitch','dick','cock','pussy','slut','whore','retard','fag']
-    if (banned.some(w => val.toLowerCase().includes(w))) return 'Username not allowed'
-    return ''
-  }
-
   const handleSubmit = async () => {
     if (!available || !!error || !user) return
     setSaving(true)
 
-    const { error: dbErr } = await supabase
-      .from('profiles')
-      .upsert({
-        id: user.id,
-        username,
-        elo: 0,
-        wins: 0,
-        losses: 0,
-        debates: 0,
-      }, { onConflict: 'id' })
-
-    console.log('Save error:', dbErr)
+    const { error: dbErr } = await supabase.rpc('claim_username', { p_username: username })
 
     if (dbErr) {
       setError(`Failed: ${dbErr.message}`)

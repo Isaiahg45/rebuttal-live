@@ -1,12 +1,12 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode, CSSProperties } from 'react'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { useAuth } from '../context/AuthContext'
 import { supabase } from '../../lib/supabase'
 import Nav from '../components/Nav'
+import { connectSocket } from '../../lib/socket'
 
-const SERVER_URL = 'https://rebuttal-live-production-3388.up.railway.app'
 
 // ─────────────────────────────────────────────────────────────────────────
 // NOTE ON BACKEND DEPENDENCIES
@@ -237,7 +237,7 @@ const [skitSpeakerName, setSkitSpeakerName] = useState('')
     if (!myUsername) return
     let cancelled = false
 
-    const socket = io(SERVER_URL, { transports: ['websocket', 'polling'] })
+    const socket = connectSocket()
     socketRef.current = socket
 
     socket.on('connect', async () => {

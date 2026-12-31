@@ -1,8 +1,9 @@
 'use client'
 import { useEffect, useState, useRef } from 'react'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { useAuth } from '../context/AuthContext'
 import Nav from '../components/Nav'
+import { connectSocket } from '../../lib/socket'
 
 function fmt(s: number) {
   const h = Math.floor(s / 3600)
@@ -32,7 +33,7 @@ export default function TopicPage() {
   const username = usernameRef.current
 
   useEffect(() => {
-    const s = io('https://rebuttal-live-production-3388.up.railway.app', { transports: ['websocket', 'polling'] })
+    const s = connectSocket()
     socketRef.current = s
     s.on('connect', () => { setConnected(true); s.emit('join_topic_of_day', { username }) })
     s.on('disconnect', () => setConnected(false))

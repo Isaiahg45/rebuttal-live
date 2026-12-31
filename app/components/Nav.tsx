@@ -4,10 +4,10 @@ import { useAuth } from '../context/AuthContext'
 import { supabase } from '../../lib/supabase'
 import { useRouter } from 'next/navigation'
 import { useState, useEffect, useRef } from 'react'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { useNotifications } from '../hooks/useNotifications'
+import { connectSocket } from '../../lib/socket'
 
-const PRESENCE_SERVER_URL = 'https://rebuttal-live-production-3388.up.railway.app'
 
 interface NavProps { active: string }
 
@@ -53,7 +53,7 @@ const { notifications, markSeen, markAllSeen } = useNotifications(profile?.usern
   useEffect(() => {
     const username = profile?.username
     if (!username) return
-    const socket = io(PRESENCE_SERVER_URL, { transports: ['websocket', 'polling'] })
+    const socket = connectSocket()
     presenceSocketRef.current = socket
     const announce = () => socket.emit('presence_identify', { username })
     socket.on('connect', announce)
@@ -196,9 +196,8 @@ const { notifications, markSeen, markAllSeen } = useNotifications(profile?.usern
                                         onClick={async () => {
                                           const sender = n.message?.match(/^(\S+) sent you/)?.[1]
                                           if (!sender || !profile?.username) return
-                                          await supabase.from('buddies').insert([
-                                            { user_a: profile.username, user_b: sender },
-                                          ])
+                                          await supabase.from('buddies').update({ status: 'accepted' })
+                                            .eq('requester_username', sender).eq('recipient_username', profile.username)
                                           await markSeen(n.id)
                                         }}
                                         style={{ marginTop: '8px', background: 'rgba(168,85,247,0.15)', border: '1px solid rgba(168,85,247,0.4)', borderRadius: '6px', padding: '5px 12px', color: '#a855f7', fontSize: '12px', fontWeight: 700, cursor: 'pointer', fontFamily: 'DM Sans, sans-serif' }}

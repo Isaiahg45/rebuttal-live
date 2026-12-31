@@ -28,12 +28,8 @@ export function useBuddies(myUsername: string, isPro: boolean = false) {
     if (!isPro && buddies.length >= BUDDY_LIMIT) {
       return { error: `You've reached the ${BUDDY_LIMIT} buddy limit. Buy unlimited buddies for 400 coins in the Shop.` }
     }
-    await supabase.from('buddies').insert({ requester_username: myUsername, recipient_username: toUsername })
-    await supabase.from('notifications').insert({
-      recipient_username: toUsername,
-      type: 'buddy_request',
-      message: `🤝 ${myUsername} sent you a buddy request!`,
-    })
+    const { error } = await supabase.rpc('send_buddy_request', { p_to: toUsername })
+    if (error) return { error: error.message }
     refresh()
     return {}
   }

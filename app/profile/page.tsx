@@ -246,7 +246,7 @@ const [bio, setBio] = useState('')
   const saveUsername = async () => {
     if (usernameError || (!usernameAvailable && newUsername !== profile?.username)) return
     setSaving(true)
-    const { error } = await supabase.from('profiles').update({ username: newUsername }).eq('id', user.id)
+    const { error } = await supabase.rpc('claim_username', { p_username: newUsername })
     if (error) { setUsernameError('Failed. Try again.'); setSaving(false); return }
     setEditing(false); setSaving(false); window.location.reload()
   }
@@ -268,22 +268,19 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     }
     const confirmed = window.confirm(`Changing your profile picture costs 500 💰 Rebut coins. You currently have ${myCoins}. Continue?`)
     if (!confirmed) { e.target.value = ''; return }
-    // Deduct coins first
-    const { error: coinErr } = await supabase.from('profiles').update({ coins: myCoins - 500 }).eq('id', user.id)
-    if (coinErr) { alert('Failed to deduct coins. Try again.'); e.target.value = ''; return }
   }
 
   setUploading(true)
   try {
     const ext = file.name.split('.').pop()
-    const path = `${user.id}/avatar.${ext}`
+    const path = `${user.id}/${Date.now()}.${ext}`
     const { error: upErr } = await supabase.storage
       .from('avatars')
-      .upload(path, file, { upsert: true, contentType: file.type })
+      .upload(path, file, { contentType: file.type })
     if (upErr) throw upErr
     const { data: { publicUrl } } = supabase.storage.from('avatars').getPublicUrl(path)
-    const url = `${publicUrl}?t=${Date.now()}`
-    const { error: dbErr } = await supabase.from('profiles').update({ avatar_url: url }).eq('id', user.id)
+    const url = publicUrl
+    const { error: dbErr } = await supabase.rpc('set_avatar', { p_url: url }) // charges 500 coins after the first one
     if (dbErr) throw dbErr
     setAvatarUrl(url)
     // Force a full refresh so Nav, rankings, everywhere picks up the new avatar
@@ -297,7 +294,8 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
 }
   const deleteAccount = async () => {
     if (deleteText !== 'DELETE') return
-    await supabase.from('profiles').delete().eq('id', user.id)
+    const { error } = await supabase.rpc('delete_my_profile')
+    if (error) { alert(error.message); return }
     await supabase.auth.signOut()
     window.location.href = '/'
   }
@@ -305,7 +303,7 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
  const saveBio = async () => {
     if (bio.length > 400) return
     setBioSaving(true)
-    await supabase.from('profiles').update({ bio }).eq('id', user.id)
+    await supabase.rpc('save_bio', { p_bio: bio })
     setBioSaving(false)
   }
 
@@ -313,7 +311,9 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const next = badges.includes(badge) ? badges.filter(b => b !== badge) : [...badges, badge]
     setBadges(next)
     setBadgeSaving(true)
-    await supabase.from('profiles').update({ badges: next }).eq('id', user.id)
+    const { error } = await supabase.rpc(badges.includes(badge) ? 'remove_badge' : 'add_badge', { p_badge: badge })
+    if (error) { setBadges(badges); alert(error.message) }
+    refreshProfile()
     setBadgeSaving(false)
   }
 
@@ -492,7 +492,7 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
               <span>BIO</span>
               <span style={{ fontSize: '11px', color: bio.length > 360 ? (bio.length > 400 ? '#ef4444' : '#ff9500') : 'rgba(255,255,255,0.2)' }}>{bio.length}/400</span>
             </div>
-            {!profile?.bio && !bio ? (
+            {profile?.bio == null ? (
               <div style={{ padding: '16px 20px' }}>
                 <div style={{ fontSize: '12px', color: 'rgba(255,255,255,0.3)', marginBottom: '12px' }}>Add a bio to your public profile. One-time unlock.</div>
                 <button onClick={async () => {
@@ -500,7 +500,8 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
                   if (myCoins < 50) { alert(`You need 50 💰 Rebut coins to unlock a bio. You have ${myCoins}.`); return }
                   const confirmed = window.confirm(`Unlock bio for 50 💰 Rebut coins? You have ${myCoins}.`)
                   if (!confirmed) return
-                  await supabase.from('profiles').update({ coins: myCoins - 50, bio: '' }).eq('id', user.id)
+                  const { error } = await supabase.rpc('unlock_bio')
+                  if (error) { alert(error.message); return }
                   refreshProfile()
                   setBio('')
                 }} style={{ background: 'rgba(255,214,10,0.12)', border: '1px solid rgba(255,214,10,0.3)', borderRadius: '8px', padding: '8px 16px', color: '#ffd60a', fontSize: '13px', fontWeight: 700, cursor: 'pointer', fontFamily: 'DM Sans, sans-serif' }}>
@@ -539,8 +540,6 @@ const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
                             if (myCoins < 50) { alert(`Adding a badge costs 50 Rebut coins. You have ${myCoins}.`); return }
                             const confirmed = window.confirm(`Add "${badge}" badge for 50 Rebut coins? You have ${myCoins}.`)
                             if (!confirmed) return
-                            await supabase.from('profiles').update({ coins: myCoins - 50 }).eq('id', user.id)
-                            refreshProfile()
                           }
                           toggleBadge(badge)
                         }} style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', fontWeight: 700, padding: '6px 12px', borderRadius: '20px', border: `1px solid ${selected ? 'rgba(168,85,247,0.6)' : 'rgba(255,255,255,0.1)'}`, background: selected ? 'rgba(168,85,247,0.15)' : 'transparent', color: selected ? '#c084fc' : 'rgba(255,255,255,0.35)', cursor: 'pointer', fontFamily: 'DM Sans, sans-serif', transition: 'all 0.15s' }}>

@@ -1,13 +1,14 @@
 'use client'
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { useParams, useSearchParams } from 'next/navigation'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { supabase } from '../../../lib/supabase'
 import { useAuth } from '../../context/AuthContext'
 import Nav from '../../components/Nav'
 import { useRouter } from 'next/navigation'
 import AgoraRTC from 'agora-rtc-sdk-ng'
 import type { IAgoraRTCClient, ILocalAudioTrack, IRemoteAudioTrack, ILocalVideoTrack, IRemoteVideoTrack } from 'agora-rtc-sdk-ng'
+import { connectSocket, socketFetch } from '../../../lib/socket'
 
 function getTierName(elo: number): string {
   if (elo >= 1000) return 'Rebutter'
@@ -21,7 +22,6 @@ function getTierName(elo: number): string {
   return 'Incompetent'
 }
 const AGORA_APP_ID = process.env.NEXT_PUBLIC_AGORA_APP_ID!
-const SERVER_URL = 'https://rebuttal-live-production-3388.up.railway.app'
 
 interface Player { username: string; score: number; elo: number }
 interface TranscriptEntry {
@@ -256,6 +256,14 @@ const [sides, setSides] = useState<Record<string, 'pro' | 'con'>>({})
 const [mySide, setMySide] = useState<'pro' | 'con' | null>(null)
   useEffect(() => { myUsernameRef.current = myUsername }, [myUsername])
   useEffect(() => { profileRef.current = profile }, [profile])
+  const betConfirmedRef = useRef(false)
+  const betTargetRef = useRef<string | null>(null)
+  const betAmountRef = useRef(0)
+  useEffect(() => {
+    betConfirmedRef.current = betConfirmed
+    betTargetRef.current = betTarget
+    betAmountRef.current = betAmount
+  }, [betConfirmed, betTarget, betAmount])
   useEffect(() => { userRef.current = user }, [user])
   useEffect(() => { turnEndedRef.current = turnEnded }, [turnEnded])
   useEffect(() => { isMyTurnRef.current = isMyTurn }, [isMyTurn])
@@ -319,7 +327,9 @@ const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: v
       // Join Agora channel — use socket ID as uid (numeric hash)
      if (!agoraUidRef.current) agoraUidRef.current = Math.floor(Math.random() * 100000) + 1
 const numericUid = agoraUidRef.current
-     const tokenRes = await fetch(`${SERVER_URL}/api/agora-token?channelName=${channelName}&uid=${numericUid}`)
+     const tokenRes = await socketFetch(socketRef.current, `/api/agora-token?channelName=${channelName}&uid=${numericUid}`, {
+       headers: passwordParam ? { 'x-room-password': passwordParam } : undefined,
+     })
 const { token } = await tokenRes.json()
 await client.join(AGORA_APP_ID, channelName, token, numericUid)
       console.log('✅ Agora joined, uid:', numericUid, 'channel:', channelName)
@@ -441,7 +451,7 @@ console.log('✅ Remote analyser connected')
         const fd = new FormData()
         fd.append('audio', blob, `recording.${ext}`)
         try {
-          const res = await fetch(`${SERVER_URL}/api/transcribe`, { method: 'POST', body: fd })
+          const res = await socketFetch(socketRef.current, '/api/transcribe', { method: 'POST', body: fd })
           const data = await res.json()
           console.log('🎤 Whisper response:', data)
           resolve(data.transcript || '')
@@ -495,7 +505,7 @@ console.log('✅ Remote analyser connected')
     document.addEventListener('click', unlockAudio, { once: true })
     document.addEventListener('touchstart', unlockAudio, { once: true })
 
-    const socket = io(SERVER_URL, { transports: ['websocket', 'polling'] })
+    const socket = connectSocket()
     socketRef.current = socket
 
    socket.on('connect', async () => {
@@ -785,14 +795,14 @@ localAudioTrackRef.current?.setEnabled(true)          } else {
         score: 0, aiFeedback: '', timestamp: Date.now(), turnNumber: 0
       }])
     })
-socket.on('vc_debate_ended', async ({ standings: s, eloChanges, customStake, serverHandledElo, draw, forfeit, forfeitUsername }: any) => {    
+socket.on('vc_debate_ended', async ({ standings: s, eloDeltas, draw }: any) => {    
       try { lobbyAudioRef.current?.pause() } catch (e) {}
       setStatus('ended')
       setStandings(s)
       if (draw) setIsDraw(true)
         // Generate roast card
       setRoastLoading(true)
-      fetch(`${SERVER_URL}/api/roast-card`, {
+      socketFetch(socketRef.current, '/api/roast-card', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic: roomInfo?.topic || '', standings: s, transcripts: [] })
@@ -811,92 +821,18 @@ socket.on('vc_debate_ended', async ({ standings: s, eloChanges, customStake, ser
         localStreamRef.current = null
         if (audioCtxRef.current?.state !== 'closed') audioCtxRef.current?.close()
       }, 1000)
-// Resolve bet if one was placed
-      if (betConfirmed && betTarget && profile?.username) {
-        const winner = s?.[0]?.username
-        supabase.from('bets').update({ status: winner === betTarget ? 'won' : 'lost' })
-          .eq('bettor_username', profile.username).eq('room_id', instanceId).eq('status', 'pending').then(() => {})
-        if (winner === betTarget) {
-          supabase.from('profiles').update({ coins: (profile?.coins ?? 0) + (betAmount * 2) }).eq('username', profile.username).then(() => refreshProfile())
-          alert(`🎉 Your pick won! You earned ${betAmount} 💰 Rebut coins!`)
-        } else {
-          alert(`❌ Your pick lost. You lost ${betAmount} 💰 Rebut coins.`)
-          refreshProfile()
-        }
-      }
-      const currentProfile = profileRef.current
-      const currentUser = userRef.current
-      if (!currentProfile?.username || !currentUser) return
-      const myPlace = s.findIndex((p: Player) => p.username === myUsernameRef.current)
-      if (myPlace === -1) return
-
-      const opponents = s.filter((p: Player) => p.username !== myUsernameRef.current).map((p: Player) => p.username)
-      const labelFor = (c: number): 'win' | 'loss' | 'draw' | 'forfeit_by' | 'forfeit_against' => {
-        if (draw) return 'draw'
-        if (forfeit && forfeitUsername === myUsernameRef.current) return 'forfeit_by'
-        if (forfeit && forfeitUsername && forfeitUsername !== myUsernameRef.current) return 'forfeit_against'
-        return myPlace === 0 ? 'win' : 'loss'
-      }
-      const logResult = (c: number) => {
-        const result = labelFor(c)
-        const msgs: Record<string, string> = {
-          win: `🏆 You won! +${c} ELO`,
-          loss: `❌ You lost. ${c} ELO`,
-          draw: `🤝 Draw — no ELO change`,
-          forfeit_by: `🏳️ You forfeited. ${c} ELO`,
-          forfeit_against: `🏳️ Opponent forfeited — you win! +${c} ELO`,
-        }
-        supabase.from('debate_history').insert({
-          username: myUsernameRef.current,
-          opponents,
-          topic: roomInfo?.topic || '',
-          room_type: 'vc',
-          result,
-          elo_change: c,
-          instance_id: instanceId,
-        }).then(() => {})
-        supabase.from('notifications').insert({
-          recipient_username: myUsernameRef.current,
-          type: 'game_result',
-          message: `${msgs[result]} — "${roomInfo?.topic || ''}"`,
-        }).then(() => {})
+      // The server pays out bets. This only tells the player how theirs went.
+      if (betConfirmedRef.current && betTargetRef.current) {
+        const amount = betAmountRef.current
+        if (draw) alert(`🤝 Draw. Your ${amount} 💰 Rebut coins were returned.`)
+        else if (s?.[0]?.username === betTargetRef.current) alert(`🎉 Your pick won! You earned ${amount} 💰 Rebut coins!`)
+        else alert(`❌ Your pick lost. You lost ${amount} 💰 Rebut coins.`)
       }
 
-      let change: number
-      if (serverHandledElo && customStake) {
-        change = myPlace === 0 ? customStake : -customStake
-        setEloChange(change)
-        logResult(change)
-        await supabase.from('profiles').update({
-          wins: myPlace === 0 ? (currentProfile.wins ?? 0) + 1 : (currentProfile.wins ?? 0),
-          debates: (currentProfile.debates ?? 0) + 1,
-        }).eq('id', currentUser.id)
-        return
-      }
-      if (customStake) {
-        change = myPlace === 0 ? customStake : -customStake
-      } else {
-        change = draw ? 0 : myPlace === 0 ? eloChanges.winnerElo : -Math.round(eloChanges.loserBase)
-      }
-      setEloChange(change)
-      logResult(change)
-      const oldElo = currentProfile.elo ?? 0
-      const newElo = oldElo + change
-      await supabase.from('profiles').update({
-        elo: newElo,
-        wins: myPlace === 0 ? (currentProfile.wins ?? 0) + 1 : (currentProfile.wins ?? 0),
-        debates: (currentProfile.debates ?? 0) + 1,
-      }).eq('id', currentUser.id)
-
-      const oldTierName = getTierName(oldElo)
-      const newTierName = getTierName(newElo)
-      if (newTierName !== oldTierName && newElo > oldElo) {
-        await supabase.from('notifications').insert({
-          recipient_username: currentProfile.username,
-          type: 'tier_up',
-          message: `🏆 You ranked up! You are now a ${newTierName}. Keep debating!`,
-        })
-      }
+      // The server has already saved ELO, wins and match history.
+      const change = eloDeltas?.[myUsernameRef.current]
+      if (profileRef.current?.username && change !== undefined) setEloChange(change)
+      setTimeout(refreshProfile, 1500)
     })
 
     socket.on('error', ({ message }: { message: string }) => { alert(message); router.push('/rebut') })
@@ -1582,9 +1518,8 @@ const canToggleMute = (status === 'waiting' || status === 'starting') ||
                     if (!target || !profile?.username) return
                     const myCoins = profile?.coins ?? 0
                     if (myCoins < betAmount) { alert(`Not enough coins. You have ${myCoins} 💰`); return }
-                    const { error } = await supabase.from('bets').insert([{ bettor_username: profile.username, target_username: target, room_id: instanceId, amount: betAmount, status: 'pending' }])
-                    if (error) { alert('Failed to place bet.'); return }
-                    await supabase.from('profiles').update({ coins: myCoins - betAmount }).eq('username', profile.username)
+                    const result = await socketRef.current?.emitWithAck('place_bet', { instanceId, target, amount: betAmount })
+                    if (!result?.ok) { alert(result?.error ?? 'Failed to place bet.'); return }
                     setBetTarget(target)
                     setBetConfirmed(true)
                     refreshProfile()

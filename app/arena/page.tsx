@@ -1,12 +1,12 @@
 'use client'
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { io, Socket } from 'socket.io-client'
+import type { Socket } from 'socket.io-client'
 import { useRouter } from 'next/navigation'
 import { useAuth } from '../context/AuthContext'
 import Nav from '../components/Nav'
 import type { IAgoraRTCClient, ILocalVideoTrack, IRemoteVideoTrack } from 'agora-rtc-sdk-ng'
+import { connectSocket, socketFetch } from '../../lib/socket'
 
-const SERVER_URL = 'https://rebuttal-live-production-3388.up.railway.app'
 
 interface Opponent {
   username: string
@@ -99,7 +99,7 @@ const lobbyAudioRef = useRef<HTMLAudioElement | null>(null)
 
   useEffect(() => {
     if (!myUsername) return
-    const socket = io(SERVER_URL, { transports: ['websocket', 'polling'] })
+    const socket = connectSocket()
     socketRef.current = socket
 
    socket.on('arena_queue_joined', () => {
@@ -200,7 +200,7 @@ const joinAgoraPreview = useCallback(async (channelName: string) => {
       const client = AgoraRTC.createClient({ mode: 'rtc', codec: 'vp8' })
       agoraClientRef.current = client
       const uid = Math.floor(Math.random() * 100000) + 1
-      const tokenRes = await fetch(`${SERVER_URL}/api/agora-token?channelName=${channelName}&uid=${uid}`)
+      const tokenRes = await socketFetch(socketRef.current, `/api/agora-token?channelName=${channelName}&uid=${uid}`)
       const { token } = await tokenRes.json()
       await client.join(AGORA_APP_ID, channelName, token, uid)
       const localVideoTrack = await AgoraRTC.createCameraVideoTrack()

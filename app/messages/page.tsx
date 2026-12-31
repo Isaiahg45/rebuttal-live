@@ -63,11 +63,12 @@ function MessagesInner() {
   useEffect(() => {
     if (!profile?.username) return
     supabase.from('buddies')
-      .select('user_a, user_b')
-      .or(`user_a.eq.${profile.username},user_b.eq.${profile.username}`)
+      .select('requester_username, recipient_username')
+      .eq('status', 'accepted')
+      .or(`requester_username.eq.${profile.username},recipient_username.eq.${profile.username}`)
       .then(({ data }) => {
         if (data) {
-          const list = data.map((b: any) => b.user_a === profile.username ? b.user_b : b.user_a)
+          const list = data.map((b: any) => b.requester_username === profile.username ? b.recipient_username : b.requester_username)
           setBuddies(list)
         }
       })
